@@ -1,0 +1,302 @@
+name: Deploy Mongbee gateway
+
+run-name: >-
+  Deploy source_sha=${{ inputs.source_sha }} bootstrap=${{ inputs.bootstrap }} approval_nonce=${{ inputs.approval_nonce }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: 'Exact lowercase 40-hex commit currently at Dayoooun/mongbee-harness master'
+        required: true
+        type: string
+      bootstrap:
+        description: 'Whether to use the separately reviewed first-deployment bootstrap path'
+        required: true
+        type: boolean
+        default: false
+      approval_nonce:
+        description: 'Fresh 32+ character random value; every retry requires a new value and approval'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_REPOSITORY: Dayoooun/mongbee-harness
+  APPROVAL_ENVIRONMENT: gateway-production-approval
+  SECRETS_ENVIRONMENT: gateway-production-secrets
+  CLOUDFLARE_ACCOUNT: 4bae2f9241b38c9468081ae272d09605
+
+jobs:
+  # No environment and no secrets: this job only summarizes the immutable
+  # request so the required reviewer on `authorize` can see exactly what
+  # they are approving before any credential is ever referenced.
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      deployment_digest: ${{ steps.request.outputs.deployment_digest }}
+      requested_at: ${{ steps.request.outputs.requested_at }}
+    steps:
+      - name: Validate and summarize immutable deployment request
+        id: request
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          BOOTSTRAP: ${{ inputs.bootstrap }}
+          APPROVAL_NONCE: ${{ inputs.approval_nonce }}
+          CONTROL_REF_PROTECTED: ${{ github.ref_protected }}
+          CONTROL_REF_NAME: ${{ github.ref_name }}
+          CONTROL_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$CONTROL_REF_PROTECTED" = true
+          test "$CONTROL_REF_NAME" = "$CONTROL_DEFAULT_BRANCH"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$APPROVAL_NONCE" =~ ^[A-Za-z0-9_-]{32,128}$ ]]
+          REQUESTED_AT="$(date -u +%s)"
+          CANONICAL="$(node -e 'const value={version:1,sourceRepository:process.env.SOURCE_REPOSITORY,sourceSha:process.env.SOURCE_SHA,bootstrap:process.env.BOOTSTRAP==="true",environment:process.env.APPROVAL_ENVIRONMENT,cloudflareAccount:process.env.CLOUDFLARE_ACCOUNT,approvalNonce:process.env.APPROVAL_NONCE,requestedAt:Number(process.env.REQUESTED_AT)}; process.stdout.write(JSON.stringify(value))')"
+          DEPLOYMENT_DIGEST="$(printf '%s' "$CANONICAL" | sha256sum | cut -d' ' -f1)"
+          echo "requested_at=$REQUESTED_AT" >> "$GITHUB_OUTPUT"
+          echo "deployment_digest=$DEPLOYMENT_DIGEST" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Independent production approval required"
+            echo
+            echo "Review the exact private source commit before approving the protected \`$APPROVAL_ENVIRONMENT\` job."
+            echo
+            echo "- source repository: \`$SOURCE_REPOSITORY\`"
+            echo "- source SHA: \`$SOURCE_SHA\`"
+            echo "- bootstrap: \`$BOOTSTRAP\`"
+            echo "- Cloudflare account: \`$CLOUDFLARE_ACCOUNT\`"
+            echo "- requested at (epoch): \`$REQUESTED_AT\`"
+            echo "- canonical input digest: \`sha256:$DEPLOYMENT_DIGEST\`"
+            echo
+            echo "The requester cannot approve this job. A retry requires a new nonce and a fresh approval."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Reviewer-gated. Holds only the source-read GitHub App credentials, never
+  # any production/Cloudflare secret. Consumes the one-time approval grant,
+  # then independently proves via the GitHub API (no checkout, no topology
+  # exposure) that source_sha is current master, the merge commit of a
+  # merged PR, and carries an APPROVED review from an authorized operator
+  # distinct from the dispatcher and the commit author/committer, whose
+  # reviewed head tree matches the exact commit that will be deployed.
+  authorize:
+    needs: prepare
+    environment: gateway-production-approval
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    outputs:
+      source_sha: ${{ steps.verify.outputs.source_sha }}
+      tree_sha: ${{ steps.verify.outputs.tree_sha }}
+    steps:
+      - name: Revalidate approval freshness and consume one-time grant
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          BOOTSTRAP: ${{ inputs.bootstrap }}
+          APPROVAL_NONCE: ${{ inputs.approval_nonce }}
+          REQUESTED_AT: ${{ needs.prepare.outputs.requested_at }}
+          EXPECTED_DIGEST: ${{ needs.prepare.outputs.deployment_digest }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          NOW="$(date -u +%s)"
+          AGE="$((NOW - REQUESTED_AT))"
+          if [ "$AGE" -lt 0 ] || [ "$AGE" -gt 3600 ]; then
+            echo "The approval request is stale. Dispatch a fresh request."
+            exit 1
+          fi
+          CANONICAL="$(node -e 'const value={version:1,sourceRepository:process.env.SOURCE_REPOSITORY,sourceSha:process.env.SOURCE_SHA,bootstrap:process.env.BOOTSTRAP==="true",environment:process.env.APPROVAL_ENVIRONMENT,cloudflareAccount:process.env.CLOUDFLARE_ACCOUNT,approvalNonce:process.env.APPROVAL_NONCE,requestedAt:Number(process.env.REQUESTED_AT)}; process.stdout.write(JSON.stringify(value))')"
+          ACTUAL_DIGEST="$(printf '%s' "$CANONICAL" | sha256sum | cut -d' ' -f1)"
+          test "$ACTUAL_DIGEST" = "$EXPECTED_DIGEST"
+          curl --fail-with-body --silent --show-error \
+            --request POST \
+            --header "authorization: Bearer $GH_TOKEN" \
+            --header "accept: application/vnd.github+json" \
+            --header "x-github-api-version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/git/refs" \
+            --data "{\"ref\":\"refs/tags/deploy-grant-$ACTUAL_DIGEST\",\"sha\":\"${GITHUB_SHA}\"}"
+      - name: Mint private-source read token for authorization checks
+        id: source-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ secrets.MONGBEE_SOURCE_APP_ID }}
+          private-key: ${{ secrets.MONGBEE_SOURCE_APP_PRIVATE_KEY }}
+          owner: Dayoooun
+          repositories: mongbee-harness
+          permission-contents: read
+          permission-pull-requests: read
+      - name: Verify exact SHA is current master, a merged-PR merge commit, approved by an authorized distinct operator, with a tree-matching reviewed head
+        id: verify
+        env:
+          SOURCE_TOKEN: ${{ steps.source-token.outputs.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          DISPATCH_ACTOR_ID: ${{ github.event.sender.id }}
+          MONGBEE_OPERATOR_IDS: ${{ vars.MONGBEE_OPERATOR_IDS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test -n "$DISPATCH_ACTOR_ID"
+          test -n "$MONGBEE_OPERATOR_IDS"
+          API="https://api.github.com/repos/$SOURCE_REPOSITORY"
+          gh_get() { curl --fail-with-body --silent --show-error --header "authorization: Bearer $SOURCE_TOKEN" --header 'accept: application/vnd.github+json' --header 'x-github-api-version: 2022-11-28' "$1"; }
+          MASTER_SHA="$(gh_get "$API/git/ref/heads/master" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).object.sha))')"
+          test "$MASTER_SHA" = "$SOURCE_SHA"
+          COMMIT_JSON="$(gh_get "$API/commits/$SOURCE_SHA")"
+          TREE_SHA="$(printf '%s' "$COMMIT_JSON" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).commit.tree.sha))')"
+          AUTHOR_ID="$(printf '%s' "$COMMIT_JSON" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(String(JSON.parse(s).author?.id ?? "")))')"
+          COMMITTER_ID="$(printf '%s' "$COMMIT_JSON" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(String(JSON.parse(s).committer?.id ?? "")))')"
+          PULLS_JSON="$(gh_get "$API/commits/$SOURCE_SHA/pulls")"
+          PR_NUMBER="$(printf '%s' "$PULLS_JSON" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const p=JSON.parse(s).filter(pr=>pr.merged_at&&pr.merge_commit_sha===process.env.SOURCE_SHA);if(p.length!==1)process.exit(1);process.stdout.write(String(p[0].number))})')"
+          PR_JSON="$(gh_get "$API/pulls/$PR_NUMBER")"
+          HEAD_SHA="$(printf '%s' "$PR_JSON" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).head.sha))')"
+          HEAD_COMMIT_JSON="$(gh_get "$API/commits/$HEAD_SHA")"
+          HEAD_TREE_SHA="$(printf '%s' "$HEAD_COMMIT_JSON" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).commit.tree.sha))')"
+          test "$TREE_SHA" = "$HEAD_TREE_SHA"
+          REVIEWS_JSON="$(gh_get "$API/pulls/$PR_NUMBER/reviews?per_page=100")"
+          printf '%s' "$REVIEWS_JSON" | MONGBEE_OPERATOR_IDS="$MONGBEE_OPERATOR_IDS" DISPATCH_ACTOR_ID="$DISPATCH_ACTOR_ID" AUTHOR_ID="$AUTHOR_ID" COMMITTER_ID="$COMMITTER_ID" HEAD_SHA="$HEAD_SHA" node -e '
+            let s = "";
+            process.stdin.on("data", (d) => (s += d)).on("end", () => {
+              const operators = new Set(process.env.MONGBEE_OPERATOR_IDS.split(",").map((id) => id.trim()).filter(Boolean));
+              const excluded = new Set([process.env.DISPATCH_ACTOR_ID, process.env.AUTHOR_ID, process.env.COMMITTER_ID]);
+              const reviews = JSON.parse(s);
+              if (!Array.isArray(reviews) || reviews.length >= 100) process.exit(1);
+              const latestByReviewer = new Map();
+              for (const review of reviews) {
+                if (!review.user?.id) continue;
+                const id = String(review.user.id);
+                const previous = latestByReviewer.get(id);
+                if (!previous || Number(review.id) > Number(previous.id)) latestByReviewer.set(id, review);
+              }
+              const approved = [...latestByReviewer.values()].some((review) => review.state === "APPROVED" && review.commit_id === process.env.HEAD_SHA && operators.has(String(review.user.id)) && !excluded.has(String(review.user.id)));
+              if (!approved) process.exit(1);
+            });
+          '
+          echo "source_sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+          echo "tree_sha=$TREE_SHA" >> "$GITHUB_OUTPUT"
+      - name: Revoke private-source read token
+        if: ${{ always() }}
+        env:
+          SOURCE_TOKEN: ${{ steps.source-token.outputs.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SOURCE_TOKEN" || exit 0
+          curl --fail-with-body --silent --show-error --output /dev/null --request DELETE --header "authorization: Bearer $SOURCE_TOKEN" --header 'accept: application/vnd.github+json' --header 'x-github-api-version: 2022-11-28' https://api.github.com/installation/token || true
+
+  # Only job holding production Cloudflare/provider credentials, all as one
+  # protected Environment secret. No reviewer is configured here; every
+  # authorization decision already happened in `authorize`. This job never
+  # sees or echoes deployment topology: it checks out the exact authorized
+  # commit and delegates the entire mutation sequence to the private
+  # tools/gateway-deploy-production.mjs script that lives in that checkout.
+  deploy:
+    needs: authorize
+    environment: gateway-production-secrets
+    concurrency:
+      group: gateway-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mint private-source read token for deployment checkout
+        id: source-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ secrets.MONGBEE_SOURCE_APP_ID }}
+          private-key: ${{ secrets.MONGBEE_SOURCE_APP_PRIVATE_KEY }}
+          owner: Dayoooun
+          repositories: mongbee-harness
+          permission-contents: read
+      - name: Checkout exact authorized source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ needs.authorize.outputs.source_sha }}
+          token: ${{ steps.source-token.outputs.token }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify checkout matches the exact authorized commit and tree
+        env:
+          EXPECTED_SHA: ${{ needs.authorize.outputs.source_sha }}
+          EXPECTED_TREE: ${{ needs.authorize.outputs.tree_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+      - name: Revoke private-source read token
+        if: ${{ always() }}
+        env:
+          SOURCE_TOKEN: ${{ steps.source-token.outputs.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SOURCE_TOKEN" || exit 0
+          curl --fail-with-body --silent --show-error --output /dev/null --request DELETE --header "authorization: Bearer $SOURCE_TOKEN" --header 'accept: application/vnd.github+json' --header 'x-github-api-version: 2022-11-28' https://api.github.com/installation/token || true
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install locked deployment dependencies without public log disclosure
+        id: install
+        shell: bash
+        run: |
+          set -euo pipefail
+          INSTALL_LOG="$(mktemp)"
+          echo "log=$INSTALL_LOG" >> "$GITHUB_OUTPUT"
+          if npm ci >"$INSTALL_LOG" 2>&1; then
+            echo "Locked deployment dependencies installed."
+          else
+            echo "Locked dependency installation failed."
+            exit 1
+          fi
+      - name: Write protected deployment secrets to a private temp file
+        id: secrets-file
+        env:
+          MONGBEE_GATEWAY_DEPLOYMENT_SECRETS_JSON: ${{ secrets.MONGBEE_GATEWAY_DEPLOYMENT_SECRETS_JSON }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$MONGBEE_GATEWAY_DEPLOYMENT_SECRETS_JSON"
+          umask 077
+          SECRETS_FILE="$(mktemp)"
+          chmod 600 "$SECRETS_FILE"
+          printf '%s' "$MONGBEE_GATEWAY_DEPLOYMENT_SECRETS_JSON" > "$SECRETS_FILE"
+          echo "path=$SECRETS_FILE" >> "$GITHUB_OUTPUT"
+      - name: Run production deployment
+        id: run-deployment
+        env:
+          MONGBEE_DEPLOY_SOURCE_SHA: ${{ needs.authorize.outputs.source_sha }}
+          MONGBEE_DEPLOY_BOOTSTRAP: ${{ inputs.bootstrap }}
+          MONGBEE_GATEWAY_ROLLOUT: ${{ github.run_id }}-${{ github.run_attempt }}
+          MONGBEE_OPERATOR_IDS: ${{ vars.MONGBEE_OPERATOR_IDS }}
+          MONGBEE_ROUTE_CONTRACT_PUBLIC_KEY: ${{ vars.MONGBEE_ROUTE_CONTRACT_PUBLIC_KEY }}
+          MONGBEE_GATEWAY_PRODUCTION_READY: ${{ vars.MONGBEE_GATEWAY_PRODUCTION_READY }}
+          SECRETS_FILE: ${{ steps.secrets-file.outputs.path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG_FILE="$(mktemp)"
+          echo "log=$LOG_FILE" >> "$GITHUB_OUTPUT"
+          if node tools/gateway-deploy-production.mjs --secrets-file "$SECRETS_FILE" >"$LOG_FILE" 2>&1; then
+            echo "Gateway production deployment passed."
+          else
+            echo "Gateway production deployment failed."
+            exit 1
+          fi
+      - name: Delete temporary secrets and log files
+        if: ${{ always() }}
+        env:
+          SECRETS_FILE: ${{ steps.secrets-file.outputs.path }}
+          INSTALL_LOG_FILE: ${{ steps.install.outputs.log }}
+          DEPLOY_LOG_FILE: ${{ steps.run-deployment.outputs.log }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f "$SECRETS_FILE" "$INSTALL_LOG_FILE" "$DEPLOY_LOG_FILE" || true
