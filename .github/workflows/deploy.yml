@@ -346,7 +346,7 @@ jobs:
             STATUS_FILE="$STATUS_FILE" node -e 'const s=JSON.parse(require("fs").readFileSync(process.env.STATUS_FILE,"utf8")); if(s.status!=="success"||s.phase!=="complete")process.exit(1)'
             echo "Gateway production deployment passed."
           else
-            PHASE="$(STATUS_FILE="$STATUS_FILE" node -e 'const allowed=new Set(["validation","traffic-control","credential-staging","credential-rotation","dependency-deploy","dependency-probe","ingress-cutover","traffic-cleanup","status-evidence"]);let s;try{s=JSON.parse(require("fs").readFileSync(process.env.STATUS_FILE,"utf8"))}catch{process.exit(1)};if(s.status!=="failure"||!allowed.has(s.phase))process.exit(1);process.stdout.write(s.phase)')" || PHASE="status-evidence"
+            PHASE="$(STATUS_FILE="$STATUS_FILE" node -e 'const allowed=new Set(["validation","bootstrap-mutation","traffic-control","credential-staging","credential-rotation","dependency-deploy","dependency-probe","ingress-cutover","credential-revocation","traffic-cleanup","status-evidence","unmapped"]);let s;try{s=JSON.parse(require("fs").readFileSync(process.env.STATUS_FILE,"utf8"))}catch{process.exit(1)};if(s.status!=="failure"||!allowed.has(s.phase))process.exit(1);process.stdout.write(s.phase)')" || PHASE="status-evidence"
             echo "Gateway production deployment failed (phase: $PHASE)."
             exit 1
           fi
