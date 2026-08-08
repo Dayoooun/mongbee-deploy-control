@@ -151,7 +151,7 @@ jobs:
           AUTHOR_ID="$(printf '%s' "$COMMIT_JSON" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(String(JSON.parse(s).author?.id ?? "")))')"
           COMMITTER_ID="$(printf '%s' "$COMMIT_JSON" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(String(JSON.parse(s).committer?.id ?? "")))')"
           PULLS_JSON="$(gh_get "$API/commits/$SOURCE_SHA/pulls")"
-          PR_NUMBER="$(printf '%s' "$PULLS_JSON" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const p=JSON.parse(s).filter(pr=>pr.merged_at&&pr.merge_commit_sha===process.env.SOURCE_SHA);if(p.length!==1)process.exit(1);process.stdout.write(String(p[0].number))})')"
+          PR_NUMBER="$(printf '%s' "$PULLS_JSON" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const p=JSON.parse(s).filter(pr=>pr.merged_at&&pr.merge_commit_sha===process.env.SOURCE_SHA&&pr.base?.ref==="master");if(p.length!==1)process.exit(1);process.stdout.write(String(p[0].number))})')"
           PR_JSON="$(gh_get "$API/pulls/$PR_NUMBER")"
           HEAD_SHA="$(printf '%s' "$PR_JSON" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).head.sha))')"
           HEAD_COMMIT_JSON="$(gh_get "$API/commits/$HEAD_SHA")"
